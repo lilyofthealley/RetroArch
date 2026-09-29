@@ -7153,7 +7153,132 @@ end:
    return RUNLOOP_STATE_ITERATE;
 }
 
+#if defined(__linux__) && !defined(ANDROID)
+#include <glob.h>
 
+/* Low-battery warnings for PlayStation pads (hid-playstation). The kernel
+ * reports capacity in 10% steps (5, 15, 25, ...): "low" is the 15% reading,
+ * "critical" is the 5% reading (0-9%). Critical is re-pushed on every check
+ * so it stays on screen until the pad charges. */
+#define PAD_BATTERY_GLOB          "/sys/class/power_supply/ps-controller-battery-*"
+#define PAD_BATTERY_INTERVAL_SEC  60
+#define PAD_BATTERY_LOW           15
+#define PAD_BATTERY_CRITICAL      5
+#define PAD_BATTERY_LOW_FRAMES    (5 * 60)
+#define PAD_BATTERY_CRIT_FRAMES   ((PAD_BATTERY_INTERVAL_SEC - 1) * 60)
+#define PAD_BATTERY_MAX_PADS      8
+
+static bool pad_battery_read(const char *dir, const char *attr,
+      char *s, size_t len)
+{
+   char path[256];
+   FILE *f;
+
+   snprintf(path, sizeof(path), "%s/%s", dir, attr);
+   if (!(f = fopen(path, "r")))
+      return false;
+   if (!fgets(s, (int)len, f))
+      s[0] = '\0';
+   fclose(f);
+   s[strcspn(s, "\n")] = '\0';
+   return s[0] != '\0';
+}
+
+/* The kernel lights one player LED for player 1, two for player 2, etc. */
+static unsigned pad_battery_player(const char *dir)
+{
+   char pattern[256];
+   char s[8];
+   glob_t g;
+   size_t i;
+   unsigned lit = 0;
+
+   snprintf(pattern, sizeof(pattern), "%s/device/leds/*:white:player-*",
+         dir);
+   if (glob(pattern, 0, NULL, &g) == 0)
+      for (i = 0; i < g.gl_pathc; i++)
+         if (pad_battery_read(g.gl_pathv[i], "brightness", s, sizeof(s))
+               && atoi(s) > 0)
+            lit++;
+   globfree(&g);
+   return lit;
+}
+
+static void runloop_check_pad_batteries(retro_time_t current_time)
+{
+   static retro_time_t next_check = 0;
+   static char seen_path[PAD_BATTERY_MAX_PADS][128];
+   static int  seen_capacity[PAD_BATTERY_MAX_PADS];
+   static size_t seen_count = 0;
+   int capacities[PAD_BATTERY_MAX_PADS];
+   glob_t g;
+   size_t i, j;
+
+   if (current_time < next_check)
+      return;
+   next_check = current_time + PAD_BATTERY_INTERVAL_SEC * 1000000LL;
+
+   if (glob(PAD_BATTERY_GLOB, 0, NULL, &g) != 0)
+   {
+      globfree(&g);
+      seen_count = 0;
+      return;
+   }
+
+   for (i = 0; i < g.gl_pathc && i < PAD_BATTERY_MAX_PADS; i++)
+   {
+      const char *dir = g.gl_pathv[i];
+      char s[32];
+      char label[32];
+      char msg[128];
+      int  capacity   = -1;
+      int  previous   = -1;
+      unsigned player;
+
+      capacities[i] = -1;
+
+      if (   !pad_battery_read(dir, "capacity", s, sizeof(s))
+          || (capacity = atoi(s)) < 0
+          || !pad_battery_read(dir, "status", s, sizeof(s))
+          || !string_is_equal(s, "Discharging"))
+         continue;
+
+      capacities[i] = capacity;
+      for (j = 0; j < seen_count; j++)
+         if (string_is_equal(seen_path[j], dir))
+            previous = seen_capacity[j];
+
+      if ((player = pad_battery_player(dir)))
+         snprintf(label, sizeof(label), "Controller %u", player);
+      else
+         strlcpy(label, "Controller", sizeof(label));
+
+      if (capacity <= PAD_BATTERY_CRITICAL)
+      {
+         snprintf(msg, sizeof(msg), "%s battery critical: %d%%. Charge now.",
+               label, capacity);
+         runloop_msg_queue_push(msg, strlen(msg), 2, PAD_BATTERY_CRIT_FRAMES,
+               false, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+               MESSAGE_QUEUE_CATEGORY_ERROR);
+      }
+      else if (capacity <= PAD_BATTERY_LOW && capacity != previous)
+      {
+         snprintf(msg, sizeof(msg), "%s battery low: %d%%", label, capacity);
+         runloop_msg_queue_push(msg, strlen(msg), 1, PAD_BATTERY_LOW_FRAMES,
+               false, NULL, MESSAGE_QUEUE_ICON_DEFAULT,
+               MESSAGE_QUEUE_CATEGORY_WARNING);
+      }
+   }
+
+   seen_count = i;
+   for (j = 0; j < seen_count; j++)
+   {
+      strlcpy(seen_path[j], g.gl_pathv[j], sizeof(seen_path[j]));
+      seen_capacity[j] = capacities[j];
+   }
+   globfree(&g);
+}
+#endif
 
 /**
  * runloop_iterate:
@@ -7208,6 +7333,10 @@ int runloop_iterate(void)
       Discord_UpdateConnection();
 #endif
    }
+#endif
+
+#if defined(__linux__) && !defined(ANDROID)
+   runloop_check_pad_batteries(current_time);
 #endif
 
 #ifdef HAVE_BSV_MOVIE
