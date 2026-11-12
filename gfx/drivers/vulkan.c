@@ -4121,6 +4121,21 @@ static void vulkan_set_viewport(void *data, unsigned vp_width,
    vk->tracker.dirty |= VULKAN_DIRTY_DYNAMIC_BIT;
 }
 
+#ifdef VULKAN_HDR_SWAPCHAIN
+/* With HDR enabled and a filter chain that emits HDR10 itself, there is
+ * no main buffer: readback has to sample the swapchain image through the
+ * HDR->SDR pipeline. That is not possible when the swapchain was created
+ * without SAMPLED usage (see vulkan_create_swapchain). */
+static bool vulkan_hdr_readback_unsupported(vk_t *vk,
+      vulkan_filter_chain_t *filter_chain)
+{
+   return  (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
+        && (vk->context->flags & VK_CTX_FLAG_SWAPCHAIN_NO_SAMPLED)
+        && filter_chain
+        && vulkan_filter_chain_emits_hdr10(filter_chain);
+}
+#endif /* VULKAN_HDR_SWAPCHAIN */
+
 static void vulkan_readback(vk_t *vk, struct vk_image *readback_image)
 {
    VkBufferImageCopy region;
@@ -5056,8 +5071,23 @@ static bool vulkan_frame(void *data, const void *frame,
          && (vk->context->flags & VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN)
       )
    {
-      if (     (vk->flags & VK_FLAG_READBACK_PENDING)
-            || (vk->flags & VK_FLAG_READBACK_STREAMED))
+      bool readback_requested =
+               (vk->flags & VK_FLAG_READBACK_PENDING)
+            || (vk->flags & VK_FLAG_READBACK_STREAMED);
+
+#ifdef VULKAN_HDR_SWAPCHAIN
+      /* HDR readback without the main buffer samples the swapchain
+       * image, which is invalid if it was created without SAMPLED. */
+      if (     readback_requested
+            && !use_main_buffer
+            && vulkan_hdr_readback_unsupported(vk, filter_chain))
+      {
+         readback_requested = false;
+         vk->flags         &= ~VK_FLAG_READBACK_PENDING;
+      }
+#endif /* VULKAN_HDR_SWAPCHAIN */
+
+      if (readback_requested)
       {
          VkImageLayout backbuffer_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 #ifdef VULKAN_HDR_SWAPCHAIN
@@ -5814,6 +5844,14 @@ static bool vulkan_read_viewport(void *data, uint8_t *buffer, bool is_idle)
 
    VkFormat format = vk->context->swapchain_format;
 #ifdef VULKAN_HDR_SWAPCHAIN
+   if (vulkan_hdr_readback_unsupported(vk,
+            vk->filter_chain ? vk->filter_chain : vk->filter_chain_default))
+   {
+      RARCH_WARN("[Vulkan] Readback unavailable: HDR10 shader active "
+            "and swapchain has no SAMPLED usage.\n");
+      return false;
+   }
+
    if (vk->context->flags & VK_CTX_FLAG_HDR_ENABLE)
    {
       /* Hdr readback is implemented through format conversion on the GPU */

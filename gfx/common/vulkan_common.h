@@ -289,6 +289,9 @@ enum vulkan_context_flags
    VK_CTX_FLAG_HAS_ACQUIRED_SWAPCHAIN       = (1 << 4),
    /* Whether HDR colorspaces are supported by the instance */
    VK_CTX_FLAG_HDR_SUPPORT                  = (1 << 5),
+   /* Swapchain images were created without SAMPLED usage, so they
+    * cannot be read by a shader (affects HDR readback only). */
+   VK_CTX_FLAG_SWAPCHAIN_NO_SAMPLED         = (1 << 6),
 };
 
 enum vulkan_emulated_mailbox_flags

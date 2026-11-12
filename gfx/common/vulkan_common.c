@@ -2315,10 +2315,27 @@ bool vulkan_create_swapchain(gfx_ctx_vulkan_data_t *vk,
 #endif
 
    if (vkCreateSwapchainKHR(vk->context.device,
-            &info, NULL, &vk->swapchain) != VK_SUCCESS)
+            &info, NULL, &vk->swapchain) == VK_SUCCESS)
+      vk->context.flags &= ~VK_CTX_FLAG_SWAPCHAIN_NO_SAMPLED;
+   else
    {
-      RARCH_ERR("[Vulkan] Failed to create swapchain.\n");
-      return false;
+      /* Some drivers report SAMPLED in supportedUsageFlags but still
+       * fail to create a swapchain with it (e.g. Mesa V3DV on
+       * VK_KHR_display, Raspberry Pi 5). SAMPLED is only needed for
+       * HDR readback straight from the swapchain image, so retry
+       * without it and block that one readback path instead. */
+      info.imageUsage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+
+      if (vkCreateSwapchainKHR(vk->context.device,
+               &info, NULL, &vk->swapchain) != VK_SUCCESS)
+      {
+         RARCH_ERR("[Vulkan] Failed to create swapchain.\n");
+         return false;
+      }
+
+      RARCH_WARN("[Vulkan] Swapchain created without SAMPLED usage. "
+            "Readback is unavailable while an HDR10 shader is active.\n");
+      vk->context.flags |= VK_CTX_FLAG_SWAPCHAIN_NO_SAMPLED;
    }
 
    vk->context.swapchain_width        = swapchain_size.width;
